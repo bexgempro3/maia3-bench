@@ -1,0 +1,190 @@
+name: Benchmark Maia-3 Self-Play
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Model Maia-3
+        type: choice
+        required: true
+        default: maia3-5m
+        options:
+          - maia3-5m
+          - maia3-23m
+          - maia3-79m
+      games:
+        description: Number of benchmark games (1-500)
+        type: string
+        required: true
+        default: '100'
+      workers:
+        description: Concurrent Maia-3 processes (1-4)
+        type: string
+        required: true
+        default: '4'
+      max_plies:
+        description: Safety cap on half-moves per game
+        type: string
+        required: true
+        default: '240'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install Maia-3 (CPU) and download checkpoint
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-cache-dir 'git+https://github.com/CSSLab/maia3.git'
+          maia3-cache --model "$MODEL"
+
+      - name: Benchmark self-play
+        env:
+          MODEL: ${{ inputs.model }}
+          GAMES: ${{ inputs.games }}
+          WORKERS: ${{ inputs.workers }}
+          MAX_PLIES: ${{ inputs.max_plies }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import time
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          import chess
+          import chess.engine
+          import chess.pgn
+
+          model = os.environ['MODEL']
+          games = int(os.environ['GAMES'])
+          workers = int(os.environ['WORKERS'])
+          max_plies = int(os.environ['MAX_PLIES'])
+          if not (1 <= games <= 500 and 1 <= workers <= 4 and 20 <= max_plies <= 400):
+              raise SystemExit('Expected games=1..500, workers=1..4, max_plies=20..400')
+          workers = min(workers, games)
+          out = Path('benchmark-output')
+          out.mkdir(exist_ok=True)
+
+          def run_worker(worker_id):
+              cmd = [
+                  'maia3-uci', '--model', model, '--device', 'cpu',
+                  '--no-use-amp', '--use-uci-history', '--multipv', '1',
+                  '--elo', '1500', '--temperature', '1.0',
+                  '--seed', str(2026 + worker_id),
+              ]
+              count = 0
+              moves = 0
+              finished = 0
+              total_game_seconds = 0.0
+              engine = chess.engine.SimpleEngine.popen_uci(cmd, timeout=180)
+              try:
+                  path = out / f'worker-{worker_id}.pgn'
+                  with path.open('w', encoding='utf-8') as pgn:
+                      for game_id in range(worker_id, games, workers):
+                          started = time.perf_counter()
+                          board = chess.Board()
+                          game = chess.pgn.Game()
+                          game.headers['Event'] = 'Maia3 self-play benchmark'
+                          game.headers['Round'] = str(game_id + 1)
+                          game.headers['White'] = f'{model} Elo1500'
+                          game.headers['Black'] = f'{model} Elo1500'
+                          node = game
+                          while len(board.move_stack) < max_plies and not board.is_game_over(claim_draw=True):
+                              move = engine.play(
+                                  board, chess.engine.Limit(nodes=1), game=game_id
+                              ).move
+                              if move is None or move not in board.legal_moves:
+                                  raise RuntimeError(f'Invalid engine move: {move}')
+                              node = node.add_variation(move)
+                              board.push(move)
+                          naturally_finished = board.is_game_over(claim_draw=True)
+                          if naturally_finished:
+                              finished += 1
+                          game.headers['Result'] = board.result(claim_draw=True) if naturally_finished else '*'
+                          if not naturally_finished:
+                              game.headers['Termination'] = 'Max ply cap'
+                          print(game, file=pgn, end='\n\n')
+                          pgn.flush()
+                          count += 1
+                          moves += len(board.move_stack)
+                          total_game_seconds += time.perf_counter() - started
+                          print(f'Worker {worker_id}: game {game_id + 1} / {games}, '
+                                f'{len(board.move_stack)} plies, result={game.headers["Result"]}', flush=True)
+              finally:
+                  engine.quit()
+              return count, moves, finished, total_game_seconds
+
+          start = time.perf_counter()
+          with ThreadPoolExecutor(max_workers=workers) as pool:
+              results = list(pool.map(run_worker, range(workers)))
+          elapsed = time.perf_counter() - start
+          n_games = sum(r[0] for r in results)
+          n_plies = sum(r[1] for r in results)
+          n_finished = sum(r[2] for r in results)
+          mean_game_seconds = sum(r[3] for r in results) / n_games
+          games_per_sec = n_games / elapsed
+          days_for_million = 1_000_000 / games_per_sec / 86400
+          report = {
+              'model': model,
+              'workers': workers,
+              'games': n_games,
+              'naturally_finished_games': n_finished,
+              'capped_games': n_games - n_finished,
+              'plies': n_plies,
+              'elapsed_seconds_including_engine_startup': round(elapsed, 3),
+              'mean_seconds_per_game': round(mean_game_seconds, 3),
+              'games_per_second_per_runner': round(games_per_sec, 5),
+              'plies_per_second_per_runner': round(n_plies / elapsed, 3),
+              'estimated_days_for_1m_one_runner': round(days_for_million, 2),
+              'estimated_days_for_1m_20_runners_ideal': round(days_for_million / 20, 2),
+          }
+          (out / 'report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+          print('\n=== BENCHMARK RESULTS ===')
+          print(json.dumps(report, indent=2))
+
+          summary = [
+              '## Maia-3 self-play benchmark',
+              f'- Model: **{model}**, processes: **{workers}**',
+              f'- Games: **{n_games}** (finished: {n_finished}, capped: {n_games - n_finished})',
+              f'- Total time: **{elapsed:.1f} s**',
+              f'- Mean single-game duration: **{mean_game_seconds:.2f} s**',
+              f'- Runner throughput: **{games_per_sec:.4f} games/s**',
+              f'- Speed: **{n_plies / elapsed:.2f} plies/s**',
+              f'- Estimated 1M games on one equivalent runner: **{days_for_million:.1f} days**',
+              f'- Idealized 20-runner estimate: **{days_for_million / 20:.1f} days**',
+              '',
+              '> Estimates are extrapolations, not a measured million-game run.',
+              '> Truncated games count toward throughput; if many are capped, increase max_plies.',
+              '> Setup/download time, runner queues and job restarts are not included.',
+          ]
+          step_summary = os.environ.get('GITHUB_STEP_SUMMARY')
+          if step_summary:
+              with open(step_summary, 'a', encoding='utf-8') as f:
+                  f.write('\n'.join(summary) + '\n')
+          PY
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maia3-benchmark-results
+          path: benchmark-output/
+          if-no-files-found: warn
