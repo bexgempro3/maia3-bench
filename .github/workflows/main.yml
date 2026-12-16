@@ -1,190 +1,270 @@
-name: Benchmark Maia-3 Self-Play
+name: Maia-3 2600 - 100K PGN to Tmpfiles
 
 on:
   workflow_dispatch:
     inputs:
-      model:
-        description: Model Maia-3
-        type: choice
-        required: true
-        default: maia3-5m
-        options:
-          - maia3-5m
-          - maia3-23m
-          - maia3-79m
       games:
-        description: Number of benchmark games (1-500)
-        type: string
+        description: 'Total games (100 for test, 100000 for full run)'
         required: true
-        default: '100'
-      workers:
-        description: Concurrent Maia-3 processes (1-4)
-        type: string
-        required: true
-        default: '4'
-      max_plies:
-        description: Safety cap on half-moves per game
-        type: string
-        required: true
-        default: '240'
+        type: choice
+        options: ['100', '1000', '100000']
+        default: '100000'
 
 permissions:
   contents: read
 
+concurrency:
+  group: maia3-2600-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TOTAL_GAMES: ${{ inputs.games }}
+  SHARDS: '10'
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  HF_HUB_DISABLE_PROGRESS_BARS: '1'
+
 jobs:
-  benchmark:
+  generate:
+    name: Shard ${{ matrix.shard }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    env:
-      OMP_NUM_THREADS: '1'
-      MKL_NUM_THREADS: '1'
-      OPENBLAS_NUM_THREADS: '1'
-      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install Maia-3 (CPU) and download checkpoint
-        env:
-          MODEL: ${{ inputs.model }}
+      - name: Install Maia-3 (CPU)
         run: |
           python -m pip install --upgrade pip
           python -m pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install --no-cache-dir 'git+https://github.com/CSSLab/maia3.git'
-          maia3-cache --model "$MODEL"
+          maia3-cache --model maia3-5m
 
-      - name: Benchmark self-play
+      - name: Generate and gzip PGN
         env:
-          MODEL: ${{ inputs.model }}
-          GAMES: ${{ inputs.games }}
-          WORKERS: ${{ inputs.workers }}
-          MAX_PLIES: ${{ inputs.max_plies }}
+          SHARD_ID: ${{ matrix.shard }}
+        shell: bash
         run: |
+          set -euo pipefail
           python - <<'PY'
+          import concurrent.futures as cf
+          import gzip
           import json
           import os
+          import shutil
           import time
-          from concurrent.futures import ThreadPoolExecutor
+          from datetime import datetime, timezone
           from pathlib import Path
 
           import chess
           import chess.engine
           import chess.pgn
 
-          model = os.environ['MODEL']
-          games = int(os.environ['GAMES'])
-          workers = int(os.environ['WORKERS'])
-          max_plies = int(os.environ['MAX_PLIES'])
-          if not (1 <= games <= 500 and 1 <= workers <= 4 and 20 <= max_plies <= 400):
-              raise SystemExit('Expected games=1..500, workers=1..4, max_plies=20..400')
-          workers = min(workers, games)
-          out = Path('benchmark-output')
-          out.mkdir(exist_ok=True)
+          total = int(os.environ['TOTAL_GAMES'])
+          shard = int(os.environ['SHARD_ID'])
+          nshards = int(os.environ['SHARDS'])
+          start = total * shard // nshards
+          stop = total * (shard + 1) // nshards
+          workers = min(4, stop - start)
+          if not 0 <= shard < nshards or workers < 1:
+              raise ValueError('Invalid shard/games configuration')
+          outdir = Path('shard-output')
+          outdir.mkdir(exist_ok=True)
+          date = datetime.now(timezone.utc).strftime('%Y.%m.%d')
 
-          def run_worker(worker_id):
-              cmd = [
-                  'maia3-uci', '--model', model, '--device', 'cpu',
+          def generate(worker):
+              engine = chess.engine.SimpleEngine.popen_uci([
+                  'maia3-uci', '--model', 'maia3-5m', '--device', 'cpu',
                   '--no-use-amp', '--use-uci-history', '--multipv', '1',
-                  '--elo', '1500', '--temperature', '1.0',
-                  '--seed', str(2026 + worker_id),
-              ]
-              count = 0
-              moves = 0
-              finished = 0
-              total_game_seconds = 0.0
-              engine = chess.engine.SimpleEngine.popen_uci(cmd, timeout=180)
+                  '--elo', '2600', '--temperature', '1.0', '--top-p', '1.0',
+                  '--seed', str(2600000 + shard * 4 + worker),
+              ], timeout=180)
+              path = outdir / f'part-{worker}.pgn'
+              games = completed = capped = plies = 0
               try:
-                  path = out / f'worker-{worker_id}.pgn'
-                  with path.open('w', encoding='utf-8') as pgn:
-                      for game_id in range(worker_id, games, workers):
-                          started = time.perf_counter()
+                  with path.open('w', encoding='utf-8') as f:
+                      for i in range(start + worker, stop, workers):
                           board = chess.Board()
                           game = chess.pgn.Game()
-                          game.headers['Event'] = 'Maia3 self-play benchmark'
-                          game.headers['Round'] = str(game_id + 1)
-                          game.headers['White'] = f'{model} Elo1500'
-                          game.headers['Black'] = f'{model} Elo1500'
+                          game.headers.update({
+                              'Event': 'Maia-3 2600 self-play',
+                              'Site': 'GitHub Actions',
+                              'Date': date,
+                              'Round': str(i + 1),
+                              'White': 'Maia-3 5M',
+                              'Black': 'Maia-3 5M',
+                              'WhiteElo': '2600',
+                              'BlackElo': '2600',
+                          })
                           node = game
-                          while len(board.move_stack) < max_plies and not board.is_game_over(claim_draw=True):
-                              move = engine.play(
-                                  board, chess.engine.Limit(nodes=1), game=game_id
-                              ).move
-                              if move is None or move not in board.legal_moves:
-                                  raise RuntimeError(f'Invalid engine move: {move}')
-                              node = node.add_variation(move)
-                              board.push(move)
-                          naturally_finished = board.is_game_over(claim_draw=True)
-                          if naturally_finished:
-                              finished += 1
-                          game.headers['Result'] = board.result(claim_draw=True) if naturally_finished else '*'
-                          if not naturally_finished:
-                              game.headers['Termination'] = 'Max ply cap'
-                          print(game, file=pgn, end='\n\n')
-                          pgn.flush()
-                          count += 1
-                          moves += len(board.move_stack)
-                          total_game_seconds += time.perf_counter() - started
-                          print(f'Worker {worker_id}: game {game_id + 1} / {games}, '
-                                f'{len(board.move_stack)} plies, result={game.headers["Result"]}', flush=True)
+                          while board.ply() < 400 and not board.is_game_over(claim_draw=True):
+                              result = engine.play(board, chess.engine.Limit(nodes=1), game=i)
+                              if result.move is None or result.move not in board.legal_moves:
+                                  raise RuntimeError(f'Illegal engine move in game {i + 1}')
+                              node = node.add_variation(result.move)
+                              board.push(result.move)
+                          outcome = board.outcome(claim_draw=True)
+                          if outcome is None:
+                              capped += 1
+                              game.headers['Result'] = '*'
+                              game.headers['Termination'] = 'Unfinished at 400 plies'
+                          else:
+                              completed += 1
+                              game.headers['Result'] = outcome.result()
+                              game.headers['Termination'] = outcome.termination.name
+                          print(game, file=f, end='\n\n')
+                          games += 1
+                          plies += board.ply()
+                          if games % 100 == 0:
+                              f.flush()
+                              print(f'Shard {shard}, worker {worker}: {games} games', flush=True)
               finally:
                   engine.quit()
-              return count, moves, finished, total_game_seconds
+              return {'worker': worker, 'games': games, 'completed': completed,
+                      'capped': capped, 'plies': plies, 'path': str(path)}
 
-          start = time.perf_counter()
-          with ThreadPoolExecutor(max_workers=workers) as pool:
-              results = list(pool.map(run_worker, range(workers)))
-          elapsed = time.perf_counter() - start
-          n_games = sum(r[0] for r in results)
-          n_plies = sum(r[1] for r in results)
-          n_finished = sum(r[2] for r in results)
-          mean_game_seconds = sum(r[3] for r in results) / n_games
-          games_per_sec = n_games / elapsed
-          days_for_million = 1_000_000 / games_per_sec / 86400
+          t0 = time.perf_counter()
+          with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+              results = list(pool.map(generate, range(workers)))
+          actual = sum(r['games'] for r in results)
+          if actual != stop - start:
+              raise RuntimeError(f'Expected {stop-start} games, got {actual}')
+          archive = outdir / f'shard-{shard:02d}.pgn.gz'
+          with gzip.open(archive, 'wb', compresslevel=6) as zipped:
+              for r in results:
+                  with open(r['path'], 'rb') as part:
+                      shutil.copyfileobj(part, zipped)
+                  Path(r['path']).unlink()
           report = {
-              'model': model,
-              'workers': workers,
-              'games': n_games,
-              'naturally_finished_games': n_finished,
-              'capped_games': n_games - n_finished,
-              'plies': n_plies,
-              'elapsed_seconds_including_engine_startup': round(elapsed, 3),
-              'mean_seconds_per_game': round(mean_game_seconds, 3),
-              'games_per_second_per_runner': round(games_per_sec, 5),
-              'plies_per_second_per_runner': round(n_plies / elapsed, 3),
-              'estimated_days_for_1m_one_runner': round(days_for_million, 2),
-              'estimated_days_for_1m_20_runners_ideal': round(days_for_million / 20, 2),
+              'shard': shard, 'games': actual, 'total_games': total, 'elo': 2600,
+              'completed': sum(r['completed'] for r in results),
+              'capped': sum(r['capped'] for r in results),
+              'plies': sum(r['plies'] for r in results),
+              'seconds': round(time.perf_counter() - t0, 2),
           }
-          (out / 'report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
-          print('\n=== BENCHMARK RESULTS ===')
-          print(json.dumps(report, indent=2))
-
-          summary = [
-              '## Maia-3 self-play benchmark',
-              f'- Model: **{model}**, processes: **{workers}**',
-              f'- Games: **{n_games}** (finished: {n_finished}, capped: {n_games - n_finished})',
-              f'- Total time: **{elapsed:.1f} s**',
-              f'- Mean single-game duration: **{mean_game_seconds:.2f} s**',
-              f'- Runner throughput: **{games_per_sec:.4f} games/s**',
-              f'- Speed: **{n_plies / elapsed:.2f} plies/s**',
-              f'- Estimated 1M games on one equivalent runner: **{days_for_million:.1f} days**',
-              f'- Idealized 20-runner estimate: **{days_for_million / 20:.1f} days**',
-              '',
-              '> Estimates are extrapolations, not a measured million-game run.',
-              '> Truncated games count toward throughput; if many are capped, increase max_plies.',
-              '> Setup/download time, runner queues and job restarts are not included.',
-          ]
-          step_summary = os.environ.get('GITHUB_STEP_SUMMARY')
-          if step_summary:
-              with open(step_summary, 'a', encoding='utf-8') as f:
-                  f.write('\n'.join(summary) + '\n')
+          (outdir / f'shard-{shard:02d}.json').write_text(json.dumps(report, indent=2))
+          print(json.dumps(report, indent=2), flush=True)
           PY
 
-      - name: Upload benchmark results
+      - name: Upload shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maia3-shard-${{ matrix.shard }}
+          path: shard-output/
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-upload:
+    name: Merge gzip and upload to tmpfiles (24h)
+    needs: generate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: maia3-shard-*
+          path: shards
+          merge-multiple: true
+
+      - name: Merge, verify, and compress
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import gzip
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          total = int(os.environ['TOTAL_GAMES'])
+          nshards = int(os.environ['SHARDS'])
+          root = Path('shards')
+          output = Path('output')
+          output.mkdir(exist_ok=True)
+          target = output / f'maia3_5m_elo2600_{total}.pgn.gz'
+          reports = []
+          actual_records = 0
+          with gzip.open(target, 'wb', compresslevel=6) as dest:
+              for shard in range(nshards):
+                  report = json.loads((root / f'shard-{shard:02d}.json').read_text())
+                  expected = total * (shard + 1) // nshards - total * shard // nshards
+                  if (report['shard'] != shard or report['games'] != expected
+                      or report['elo'] != 2600 or report['total_games'] != total):
+                      raise RuntimeError(f'Shard {shard} report mismatch')
+                  reports.append(report)
+                  with gzip.open(root / f'shard-{shard:02d}.pgn.gz', 'rb') as source:
+                      for line in source:
+                          if line.startswith(b'[Event '):
+                              actual_records += 1
+                          dest.write(line)
+          if actual_records != total:
+              raise RuntimeError(f'Expected {total} PGN records, got {actual_records}')
+          size = target.stat().st_size
+          if size > 100_000_000:
+              raise RuntimeError(f'File too large for tmpfiles.org: {size} bytes')
+          with target.open('rb') as f:
+              sha256 = hashlib.file_digest(f, 'sha256').hexdigest()
+          summary = {
+              'games': actual_records, 'finished': sum(r['completed'] for r in reports),
+              'capped': sum(r['capped'] for r in reports),
+              'plies': sum(r['plies'] for r in reports),
+              'archive': target.name, 'bytes': size, 'sha256': sha256,
+          }
+          (output / 'report.json').write_text(json.dumps(summary, indent=2))
+          print(json.dumps(summary, indent=2))
+          PY
+
+      - name: Upload tmpfiles.org (expires after 1 day)
+        shell: bash
+        run: |
+          set -euo pipefail
+          file="output/maia3_5m_elo2600_${TOTAL_GAMES}.pgn.gz"
+          curl --fail-with-body --silent --show-error \
+            --retry 3 --retry-all-errors --retry-delay 5 \
+            --connect-timeout 20 --max-time 600 \
+            -F "file=@${file};type=application/gzip" \
+            -F 'expire=86400' \
+            'https://tmpfiles.org/api/v1/upload' \
+            -o output/tmpfiles-response.json
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          reply = json.loads(Path('output/tmpfiles-response.json').read_text())
+          url = reply.get('data', {}).get('url', '')
+          parsed = urlsplit(url)
+          if reply.get('status') != 'success' or parsed.scheme != 'https' or parsed.netloc != 'tmpfiles.org':
+              raise RuntimeError(f'Upload failed or unexpected response: {reply}')
+          report = json.loads(Path('output/report.json').read_text())
+          message = (
+              '## Maia-3 Elo 2600 dataset\n'
+              f"- Games: **{report['games']:,}**\n"
+              f"- Finished: **{report['finished']:,}**; capped: **{report['capped']:,}**\n"
+              f"- Archive: `{report['archive']}` ({report['bytes']:,} bytes)\n"
+              f"- SHA-256: `{report['sha256']}`\n"
+              f'- Download: {url}\n'
+              '- Expires: **24 hours after upload**\n'
+          )
+          print(message)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(message)
+          PY
+
+      - name: Backup artifact (1 day)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: maia3-benchmark-results
-          path: benchmark-output/
+          name: maia3-2600-merged-pgn
+          path: output/
+          retention-days: 1
           if-no-files-found: warn
